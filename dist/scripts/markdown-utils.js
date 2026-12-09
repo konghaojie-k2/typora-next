@@ -137,6 +137,14 @@
       mathBlocks.push({ tex: tex.trim(), display: true });
       return '\n%%CHATMATH_' + (mathBlocks.length - 1) + '%%\n';
     });
+    // Block math via LaTeX delimiters \[ ... \]: must own its line(s).
+    // Line-anchored on purpose — escaped brackets (\[1\], a\[0\], \[text\](url))
+    // must stay literal text. Mirrors Rust scan_bracket_block.
+    text = text.replace(/^[ \t]*\\\[([^\n]*(?:\n(?![ \t]*\r?\n)[^\n]*)*?)(?<!\\)\\\][ \t]*\r?$/gm, function (m, tex) {
+      if (!tex.trim()) return m;
+      mathBlocks.push({ tex: tex.trim(), display: true });
+      return '\n%%CHATMATH_' + (mathBlocks.length - 1) + '%%\n';
+    });
     // Inline math: no newline inside, must not start/end with whitespace,
     // opening $ must not be escaped (aligns with KaTeX auto-render rules)
     text = text.replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, function (_, tex) {

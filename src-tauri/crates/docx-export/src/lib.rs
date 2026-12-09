@@ -113,15 +113,99 @@ pub struct MermaidImage {
     pub height_px: u32,
 }
 
+/// True when only spaces/tabs separate index i from the start of its line.
+///
+/// Guards the opener of bracket block math: an opener that does not own its
+/// line is far more likely to be a Markdown escape for a literal bracket
+/// (citation marker, array index, escaped link) than display math.
+fn is_line_start(chars: &[char], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 {
+        match chars[j - 1] {
+            '\n' => return true,
+            ' ' | '\t' => j -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Scan a line-anchored bracket block starting at the opener.
+///
+/// Returns the inner source and the char index just past the closing
+/// delimiter. None when the closer does not end a line, is itself escaped,
+/// when a blank line appears before it, or when the content is empty — in
+/// every one of those cases the text must stay literal.
+fn scan_bracket_block(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let len = chars.len();
+    let content_start = start + 2;
+    let mut i = content_start;
+
+    while i < len {
+        if chars[i] == '\n' {
+            // 内容不得跨空行：空行是段落边界，不属于同一个公式
+            let mut j = i + 1;
+            while j < len && (chars[j] == ' ' || chars[j] == '\t' || chars[j] == '\r') {
+                j += 1;
+            }
+            let blank_line = j < len && chars[j] == '\n';
+            if blank_line {
+                return None;
+            }
+        }
+
+        if chars[i] == '\\' && i + 1 < len && chars[i + 1] == ']' {
+            let escaped = i > content_start && chars[i - 1] == '\\';
+            let mut k = i + 2;
+            while k < len && (chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\r') {
+                k += 1;
+            }
+            let at_line_end = k >= len || chars[k] == '\n';
+            if at_line_end && !escaped {
+                let content: String = chars[content_start..i].iter().collect();
+                if content.trim().is_empty() {
+                    return None;
+                }
+                return Some((content, i + 2));
+            }
+        }
+
+        i += 1;
+    }
+
+    None
+}
+
+/// True when a bracket block candidate overlaps a fenced or indented code block.
+///
+/// Code samples that document LaTeX syntax are exactly where the bracket
+/// opener shows up, so bracket math is filtered against real code-block
+/// ranges. Dollar math keeps its existing behaviour.
+fn bracket_block_overlaps_code(
+    text: &str,
+    char_start: usize,
+    char_end: usize,
+    cache: &mut Option<Vec<(usize, usize)>>,
+) -> bool {
+    let ranges = cache.get_or_insert_with(|| find_code_block_ranges(text));
+    let byte_start = char_idx_to_byte_idx(text, char_start);
+    let byte_end = char_idx_to_byte_idx(text, char_end);
+    ranges
+        .iter()
+        .any(|(cs, ce)| byte_start < *ce && *cs < byte_end)
+}
+
 /// Extract math blocks from text, returning positions and content
 ///
 /// Handles both inline ($...$) and block ($$...$$) math expressions.
 /// Block math takes priority (detected first) to avoid partial matches.
+/// A line-anchored bracket block is also treated as block math.
 pub fn extract_math_blocks(text: &str) -> Vec<(usize, usize, MathBlock)> {
     let mut results = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     let len = chars.len();
     let mut i = 0;
+    let mut code_ranges: Option<Vec<(usize, usize)>> = None;
 
     while i < len {
         // Check for $$ (block math) first
@@ -223,6 +307,28 @@ pub fn extract_math_blocks(text: &str) -> Vec<(usize, usize, MathBlock)> {
 
             if i >= len {
                 i = start + 1;
+            }
+        }
+        // 块级 \[ ... \]：必须整行锚定，且不得落在代码块里
+        else if chars[i] == '\\'
+            && i + 1 < len
+            && chars[i + 1] == '['
+            && is_line_start(&chars, i)
+        {
+            match scan_bracket_block(&chars, i) {
+                Some((content, end)) => {
+                    // 已提取的 $ / $$ 区间优先：旧扫描器在 $$ 恰好结束于文本末尾时
+                    // 会把游标重置回块内重扫，块内的 \[ 不能再抽一次
+                    let overlaps_math = results.iter().any(|(s, e, _)| i < *e && *s < end);
+                    if overlaps_math || bracket_block_overlaps_code(text, i, end, &mut code_ranges)
+                    {
+                        i += 2; // 代码块或已有公式内：保持字面，交回原有扫描
+                    } else {
+                        results.push((i, end, MathBlock::Block(sanitize_latex(content.trim()))));
+                        i = end;
+                    }
+                }
+                None => i += 2,
             }
         } else {
             i += 1;

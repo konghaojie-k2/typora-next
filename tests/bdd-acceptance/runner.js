@@ -578,6 +578,16 @@ async function runAcceptanceTests() {
   totalPassed += svgDynamicResult.passed;
   totalFailed += svgDynamicResult.failed;
 
+  // Sprint 38: 块级 \[ ... \] 公式兼容（整行锚定）
+  console.log(`\n${YELLOW}▶ Sprint 38: Bracket Block Math${RESET}`);
+  const bracketMathSteps = require('./sprint38_bracket_block_math.steps');
+  const bracketMathResult = await runFeatureFile(
+    path.join(__dirname, '../sprint38/features/sprint38_bracket_block_math.feature'),
+    bracketMathSteps
+  );
+  totalPassed += bracketMathResult.passed;
+  totalFailed += bracketMathResult.failed;
+
   // Summary
   console.log(`\n${CYAN}════════════════════════════════════════════════════════════${RESET}`);
   console.log(`${GREEN}${totalPassed} passed${RESET}, ${RED}${totalFailed} failed${RESET}, ${totalPassed + totalFailed} total`);
