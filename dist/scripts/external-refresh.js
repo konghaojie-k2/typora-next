@@ -36,5 +36,30 @@
     return diskContent !== cachedContent;
   }
 
-  return { shouldPromptExternalRefresh };
+  /**
+   * watcher 的 file-changed 事件是否值得去重读磁盘校验。
+   *
+   * macOS FSEvents 的事件不能当作"内容变了"的证据：
+   * - 每次打开/切标签都会重建监听流，新流会重放最近的写入事件
+   * - 一次写入会连发多条 Modify（Create / Metadata / xattr / Data）
+   * - 仅 xattr 或元数据变化也会被报成 Modify(Data(Content))
+   *
+   * 因此事件只当触发器：先合并，再重读磁盘与 tab.content 比对，
+   * 由 shouldPromptExternalRefresh 决定是否提示。
+   *
+   * @param {{isActiveTab?: boolean, selfWriteInFlight?: number, promptVisible?: boolean}} [options]
+   * @returns {boolean}
+   */
+  function shouldVerifyFileChange(options) {
+    const opts = options || {};
+    // 本应用自己正在写盘：这些事件来自自己的写入，不是外部修改
+    if (opts.selfWriteInFlight > 0) return false;
+    // 已有提示在屏：不重复读盘
+    if (opts.promptVisible) return false;
+    // 事件不属于当前标签：watcher 只跟随当前标签，忽略其余
+    if (!opts.isActiveTab) return false;
+    return true;
+  }
+
+  return { shouldPromptExternalRefresh, shouldVerifyFileChange };
 });

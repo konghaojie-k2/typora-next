@@ -19,6 +19,7 @@ const steps = new StepRegistry();
 
 const INDEX_HTML = path.join(__dirname, '../../dist/index.html');
 const MODULE_JS = path.join(__dirname, '../../dist/scripts/external-refresh.js');
+const MAIN_JS = path.join(__dirname, '../../dist/scripts/main.js');
 
 // ============================================
 // Given
@@ -43,14 +44,32 @@ steps.given('an open tab whose file cannot be read from disk', function() {
 
 steps.given('no refresh prompt is currently visible', function() {
   this.promptVisible = false;
+  if (this.event) this.event.promptVisible = false;
 });
 
 steps.given('a refresh prompt is currently visible', function() {
   this.promptVisible = true;
+  if (this.event) this.event.promptVisible = true;
 });
 
 steps.given('the real index.html markup', function() {
   this.html = fs.readFileSync(INDEX_HTML, 'utf-8');
+});
+
+steps.given('a file-changed event arrives for the active tab', function() {
+  this.event = { isActiveTab: true, selfWriteInFlight: 0, promptVisible: false };
+});
+
+steps.given('a file-changed event arrives for a background tab', function() {
+  this.event = { isActiveTab: false, selfWriteInFlight: 0, promptVisible: false };
+});
+
+steps.given('the app is writing the file itself', function() {
+  this.event.selfWriteInFlight = 1;
+});
+
+steps.given('the real main.js source', function() {
+  this.mainJs = fs.readFileSync(MAIN_JS, 'utf-8');
 });
 
 // ============================================
@@ -64,9 +83,39 @@ steps.when('the external refresh decision is evaluated', function() {
   );
 });
 
+steps.when('the file change verification decision is evaluated', function() {
+  if (typeof ExternalRefresh.shouldVerifyFileChange !== 'function') {
+    throw new Error('external-refresh.js does not export shouldVerifyFileChange');
+  }
+  this.verify = ExternalRefresh.shouldVerifyFileChange(this.event);
+});
+
 // ============================================
 // Then
 // ============================================
+steps.then('the event should be verified against disk', function() {
+  if (this.verify !== true) {
+    throw new Error(`Expected verify=true, got ${this.verify}`);
+  }
+});
+
+steps.then('the event should be ignored', function() {
+  if (this.verify !== false) {
+    throw new Error(`Expected verify=false, got ${this.verify}`);
+  }
+});
+
+steps.then('it should route file-changed events through content verification', function() {
+  if (!this.mainJs.includes('shouldVerifyFileChange')) {
+    throw new Error('main.js does not call ExternalRefresh.shouldVerifyFileChange');
+  }
+  if (!this.mainJs.includes('verifyExternalChange')) {
+    throw new Error('main.js does not re-read disk (verifyExternalChange) for watcher events');
+  }
+  if (this.mainJs.includes('selfChangePending')) {
+    throw new Error('main.js still uses the single-shot selfChangePending flag');
+  }
+});
 steps.then('a refresh prompt should be shown', function() {
   if (this.decision !== true) {
     throw new Error(`Expected prompt=true, got ${this.decision}`);

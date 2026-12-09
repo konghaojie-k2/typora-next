@@ -665,6 +665,24 @@ fn generate_slug(text: &str) -> String {
         .to_string()
 }
 
+/// Which watcher events should be forwarded to the frontend as `file-changed`.
+///
+/// Events are only a trigger, never proof that the content changed: on macOS,
+/// FSEvents replays recent writes whenever the stream is (re)created (watch_file
+/// recreates it on every open / tab switch), emits several Modify events per
+/// write, and reports xattr-only changes as `Modify(Data(Content))`. The
+/// frontend re-reads the file and compares it with the cached tab content before
+/// showing the "modified externally" prompt.
+///
+/// Access events are the only ones dropped: they mean somebody merely read the
+/// file, so there is nothing for the frontend to verify.
+///
+/// Kept as a free function so it can be tested without a Tauri runtime —
+/// see `tests/file_watch_emit_test.rs`.
+fn should_emit_file_changed(kind: &EventKind) -> bool {
+    !matches!(kind, EventKind::Access(_))
+}
+
 /// Start watching a file for external changes
 #[tauri::command]
 fn watch_file(
@@ -686,7 +704,7 @@ fn watch_file(
     let watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| match res {
             Ok(event) => {
-                if matches!(event.kind, EventKind::Modify(_)) {
+                if should_emit_file_changed(&event.kind) {
                     let _ = app_clone.emit("file-changed", path_for_event.clone());
                 }
             }

@@ -55,7 +55,7 @@ window.agentBridge = {
     currentFolder: null,
     headings: [],
     refreshPromptVisible: false,
-    selfChangePending: false,
+    selfWriteInFlight: 0,   // 本应用正在写盘的次数（>0 时忽略 watcher 事件）
     recentFiles: [],
     searchQuery: '',
     searchMatches: [],
@@ -504,10 +504,13 @@ window.agentBridge = {
     }
   }
 
-  // Re-read the file when switching back to a tab: the watcher only covers
-  // the active tab, so external edits made while this tab was in the
-  // background would otherwise go unnoticed (tab.content is a stale cache).
-  async function checkExternalChangeOnSwitch(tab) {
+  // Re-read the file and prompt only when the disk content really differs from
+  // the cached tab content. Used by both the tab-switch check and the watcher
+  // event handler — watcher events alone are not proof of a content change
+  // (macOS FSEvents replays recent events when the stream is recreated, emits
+  // several Modify events per write, and reports xattr-only changes as data
+  // changes), so an event only triggers this verification.
+  async function verifyExternalChange(tab) {
     if (!window.__TAURI__ || !window.ExternalRefresh) return;
     if (!tab || tab.mode === 'paper') return;
     try {
@@ -526,6 +529,36 @@ window.agentBridge = {
     }
   }
 
+  // Re-read the file when switching back to a tab: the watcher only covers
+  // the active tab, so external edits made while this tab was in the
+  // background would otherwise go unnoticed (tab.content is a stale cache).
+  async function checkExternalChangeOnSwitch(tab) {
+    await verifyExternalChange(tab);
+  }
+
+  // Coalesce the burst of events a single write produces (macOS sends 3-4 per
+  // save) so one external edit costs one disk read.
+  let fileChangeTimer = null;
+  let fileChangePath = null;
+  function scheduleFileChangeCheck(changedPath) {
+    const tab = state.tabs[state.activeTab];
+    const shouldVerify = window.ExternalRefresh && window.ExternalRefresh.shouldVerifyFileChange({
+      isActiveTab: !!tab && tab.path === changedPath,
+      selfWriteInFlight: state.selfWriteInFlight,
+      promptVisible: state.refreshPromptVisible
+    });
+    if (!shouldVerify) return;
+
+    fileChangePath = changedPath;
+    if (fileChangeTimer) clearTimeout(fileChangeTimer);
+    fileChangeTimer = setTimeout(() => {
+      fileChangeTimer = null;
+      const activeTab = state.tabs[state.activeTab];
+      if (!activeTab || activeTab.path !== fileChangePath) return;
+      verifyExternalChange(activeTab);
+    }, 200);
+  }
+
   async function unwatchCurrentFile() {
     if (!window.__TAURI__) return;
     try {
@@ -538,16 +571,9 @@ window.agentBridge = {
   function setupFileWatcher() {
     if (!window.__TAURI__) return;
     const { listen } = window.__TAURI__.event;
+    // The event is only a trigger: verify the content on disk before prompting.
     listen('file-changed', (event) => {
-      const changedPath = event.payload;
-      if (state.selfChangePending) {
-        state.selfChangePending = false;
-        return;
-      }
-      const activeTab = state.tabs[state.activeTab];
-      if (activeTab && activeTab.path === changedPath && !state.refreshPromptVisible) {
-        showRefreshPrompt(changedPath);
-      }
+      scheduleFileChangeCheck(event.payload);
     });
 
     // Open a file delivered by the OS (file association, command line,
@@ -2897,10 +2923,13 @@ window.agentBridge = {
     // 3. 写文件
     if (result.warning) showToast(result.warning);
 
+    // 自己的写入不算外部修改：写盘期间忽略 watcher 事件，
+    // 写完同步 tab.content 后再恢复（内容比对也会兜底）
+    state.selfWriteInFlight++;
     try {
-      state.selfChangePending = true;
       await invoke('write_file', { path: tab.path, content: result.newSource });
     } catch (err) {
+      state.selfWriteInFlight--;
       // 写失败：回滚按钮可点状态
       showError('保存失败: ' + err);
       const primary = wrapper.querySelector('.mermaid-fix-btn-primary');
@@ -2913,6 +2942,7 @@ window.agentBridge = {
 
     // 4. 同步 tab.content + 替换 DOM
     tab.content = result.newSource;
+    state.selfWriteInFlight--;
     if (elements.sourceCode) elements.sourceCode.textContent = result.newSource;
 
     const newPre = document.createElement('pre');
@@ -3114,12 +3144,15 @@ window.agentBridge = {
           const newContent = lines.join('\n');
           tab.content = newContent;
           elements.sourceCode.textContent = newContent;
-          state.selfChangePending = true;
+          // 自己的写入不算外部修改：写盘期间忽略 watcher 事件
+          state.selfWriteInFlight++;
           try {
             await invoke('write_file', { path: tab.path, content: newContent });
           } catch (err) {
             console.error('Failed to save file:', err);
             showError('保存失败: ' + err);
+          } finally {
+            state.selfWriteInFlight--;
           }
         }
       });
