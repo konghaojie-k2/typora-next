@@ -241,18 +241,41 @@ async fn get_demo_file(app: tauri::AppHandle) -> Result<FileResult, String> {
     })
 }
 
-/// Pure decision: should we request OS-level user attention for an externally
-/// opened file? Returns true when the window is not focused.
+/// What to do when a file is opened from the OS and the window is unfocused.
 ///
-/// Kept as a free function (not a method) so it can be unit-tested without
-/// any Tauri runtime — see `tests/test_notify_external_open.rs`.
-/// Conservative default: if focus state is unknown, request attention.
-fn should_request_attention(is_focused: bool) -> bool {
-    !is_focused
+/// Kept as pure data + a free decision function (not a method) so the policy
+/// can be unit-tested without any Tauri runtime — see
+/// `tests/test_notify_external_open.rs`.
+#[derive(PartialEq, Eq, Debug)]
+enum ExternalOpenAttention {
+    /// Window already focused: nothing to do.
+    None,
+    /// macOS: raise the window to the front (show + set_focus).
+    RaiseWindow,
+    /// Windows/Linux: flash the taskbar entry without stealing focus.
+    FlashTaskbar,
 }
 
-/// Request OS-level taskbar/Dock attention when a file is opened from the
-/// OS (file association / command line) and the app window is not focused.
+/// Platform-aware attention policy for externally opened files.
+///
+/// macOS rationale (Sprint 38): LaunchServices marks the app active on file
+/// open, which silently no-ops `requestUserAttention` (active apps can't
+/// bounce the Dock) while the window may still be buried behind other apps'
+/// windows. Raising the window explicitly is the only reliable feedback.
+/// Conservative default: if focus state is unknown, still give feedback.
+fn attention_for_external_open(is_focused: bool, is_macos: bool) -> ExternalOpenAttention {
+    if is_focused {
+        ExternalOpenAttention::None
+    } else if is_macos {
+        ExternalOpenAttention::RaiseWindow
+    } else {
+        ExternalOpenAttention::FlashTaskbar
+    }
+}
+
+/// Give OS-level feedback when a file is opened from the OS (file
+/// association / command line) and the app window is not visible:
+/// macOS raises the window, other platforms flash the taskbar.
 /// No-op when the window already has focus.
 ///
 /// Frontend contract:
@@ -262,9 +285,17 @@ fn should_request_attention(is_focused: bool) -> bool {
 #[tauri::command]
 async fn notify_external_file_opened(window: tauri::Window) -> Result<(), String> {
     let focused = window.is_focused().unwrap_or(false);
-    if should_request_attention(focused) {
-        use tauri::UserAttentionType;
-        let _ = window.request_user_attention(Some(UserAttentionType::Informational));
+    match attention_for_external_open(focused, cfg!(target_os = "macos")) {
+        ExternalOpenAttention::None => {}
+        ExternalOpenAttention::RaiseWindow => {
+            // tao's set_focus does makeKeyAndOrderFront + NSApp.activate(true)
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        ExternalOpenAttention::FlashTaskbar => {
+            use tauri::UserAttentionType;
+            let _ = window.request_user_attention(Some(UserAttentionType::Informational));
+        }
     }
     Ok(())
 }
