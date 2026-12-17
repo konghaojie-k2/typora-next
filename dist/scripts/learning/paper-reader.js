@@ -667,11 +667,12 @@
         } else if (src.startsWith('../')) {
           let segments = baseDir.split('/').filter(s => s.length > 0);
           let relPath = src;
+          const rootPrefix = baseDir.startsWith('/') ? '/' : '';
           while (relPath.startsWith('../')) {
             if (segments.length > 0) segments.pop();
             relPath = relPath.substring(3);
           }
-          absolutePath = segments.join('/') + '/' + relPath;
+          absolutePath = rootPrefix + segments.join('/') + '/' + relPath;
         } else if (!src.startsWith('/')) {
           absolutePath = baseDir + '/' + src;
         }

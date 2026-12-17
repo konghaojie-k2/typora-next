@@ -3080,6 +3080,10 @@ window.agentBridge = {
           // Split baseDir into segments and navigate up
           let segments = baseDir.split(/[\\/]+/).filter(s => s.length > 0);
           let relPath = src;
+          // Preserve leading slash on Unix absolute paths (macOS/Linux):
+          // filter() drops the empty root segment, so without this the resolved
+          // path becomes relative (Users/... instead of /Users/...).
+          const rootPrefix = baseDir.startsWith('/') ? '/' : '';
 
           // Count and remove '../' prefixes
           while (relPath.startsWith('../')) {
@@ -3089,7 +3093,7 @@ window.agentBridge = {
             relPath = relPath.substring(3);
           }
 
-          absolutePath = segments.join('/') + '/' + relPath;
+          absolutePath = rootPrefix + segments.join('/') + '/' + relPath;
         } else if (!src.startsWith('/')) {
           // Path without ./ prefix, relative to baseDir
           absolutePath = baseDir + '/' + src;

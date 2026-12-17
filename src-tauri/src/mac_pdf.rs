@@ -38,6 +38,96 @@ pub async fn export_pdf(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+/// 将 HTML 中的 Tauri asset 图片 URL（asset://localhost/... 或
+/// http://asset.localhost/...）替换为 base64 data URI。
+///
+/// 读取失败或非本地文件时保留原 URL，不影响其余内容。
+pub fn inline_asset_images(html: &str) -> String {
+    use regex::Regex;
+
+    let prefix = r#"(?:asset://localhost/|https?://asset\.localhost/)"#;
+    let patterns = [
+        (format!(r#"(?i)"({}[^"]*)""#, prefix), "\"", "\""),
+        (format!(r#"(?i)'({}[^']*)'"#, prefix), "'", "'"),
+        (format!(r#"(?i)url\(\s*['"]?({}[^'")\s]*)\s*\)"#, prefix), "url(", ")"),
+    ];
+
+    let mut out = html.to_string();
+    for (pattern, left, right) in patterns {
+        let Ok(re) = Regex::new(&pattern) else { continue };
+        let replaced = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let url = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                match asset_url_to_data_uri(url) {
+                    Some(data_uri) => format!("{}{}{}", left, data_uri, right),
+                    None => full.to_string(),
+                }
+            })
+            .into_owned();
+        out = replaced;
+    }
+    out
+}
+
+fn asset_url_to_data_uri(url: &str) -> Option<String> {
+    use base64::Engine;
+
+    let rest = url
+        .strip_prefix("asset://localhost/")
+        .or_else(|| url.strip_prefix("http://asset.localhost/"))
+        .or_else(|| url.strip_prefix("https://asset.localhost/"))
+        // 大小写变体（正则忽略大小写，但 strip_prefix 区分大小写）
+        .or_else(|| strip_asset_prefix_ci(url))?;
+
+    // 查询串 / 锚点不属于文件路径的分隔符（文件名中的 ? # 已被百分号编码）
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let decoded = urlencoding::decode(rest).unwrap_or_else(|_| rest.to_string());
+    // 规范成单斜杠绝对路径（asset://localhost//Users/... → /Users/...）
+    let path = format!("/{}", decoded.trim_start_matches(['/', '\\']));
+
+    let bytes = std::fs::read(&path).ok()?;
+    let mime = mime_for_ext(&path);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Some(format!("data:{};base64,{}", mime, encoded))
+}
+
+fn strip_asset_prefix_ci(url: &str) -> Option<&str> {
+    let lower = url.to_ascii_lowercase();
+    for prefix in [
+        "asset://localhost/",
+        "http://asset.localhost/",
+        "https://asset.localhost/",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(&url[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn mime_for_ext(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        _ => "application/octet-stream",
+    }
+}
+
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{c_char, CStr};
@@ -87,8 +177,11 @@ mod macos {
             .to_path_buf();
 
         // 2. 主路径：headless_chrome（Chromium 打印管线）
+        // 本地图片在 DOM 中是 Tauri asset:// 协议，Chrome 的 file:// 临时页无法解析，
+        // 先由 Rust 读文件并内联为 data URI（不依赖 WebView CSP）。
         if let Some(html) = html {
-            match export_via_chrome(html) {
+            let inlined = super::inline_asset_images(html);
+            match export_via_chrome(&inlined) {
                 Ok(pdf_data) => {
                     std::fs::write(&dest, &pdf_data).map_err(|e| format!("写入文件失败: {}", e))?;
                     return Ok(dest.display().to_string());
